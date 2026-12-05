@@ -1,0 +1,6 @@
+{
+  "name": "CSC Study Assistant",
+  "description": "Interactive practice tool for learners studying the legacy Canadian Securities Course (CSC).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
