@@ -67,6 +67,30 @@ export interface ActiveAttemptFeedback {
   errorExplanationFailed: boolean;
 }
 
+export interface KnowledgeBaseTopic {
+  topicId: string;
+  title: string;
+  section: number;
+  chapter: number;
+  supportsNumerical: boolean;
+}
+
+export interface RevisitEntry {
+  questionId: string;
+  topicId: string;
+  title: string;
+  section: number;
+  chapter: number;
+  supportsNumerical: boolean;
+  eligibleAtQuestionNumber: number;
+  revisited: boolean;
+}
+
+export interface CoveredQuestionRecord {
+  questionId: string;
+  topicId: string;
+}
+
 export interface GradedAttemptRecord {
   questionId: string;
   topicId: string;
@@ -82,6 +106,12 @@ export interface SessionStats {
   usedTopicIds: string[];
   usedQuestionStems: string[];
   practisedSections: number[];
+  coveredQuestions: CoveredQuestionRecord[];
+  lastChapter: number | null;
+  lastTopicId: string | null;
+  presentedCount: number;
+  revisitQueue: RevisitEntry[];
+  recentFormats: QuestionFormat[];
 }
 
 export type AppScreen = 'settings' | 'practice' | 'summary';

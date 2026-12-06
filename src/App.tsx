@@ -9,12 +9,14 @@ import {
   AppScreen,
   DifficultyLevel,
   FormatPreference,
+  KnowledgeBaseTopic,
   MissedTopicRecord,
   PracticeQuestion,
   QuestionLifecycleStatus,
   SessionStats,
 } from './types/csc';
 import { getCorrectAnswerDisplay } from './utils/answerValidation';
+import { selectTargetTopicAndFormat } from './utils/topicSelection';
 
 const INITIAL_SESSION_STATS: SessionStats = {
   gradedAttempts: [],
@@ -24,6 +26,12 @@ const INITIAL_SESSION_STATS: SessionStats = {
   usedTopicIds: [],
   usedQuestionStems: [],
   practisedSections: [],
+  coveredQuestions: [],
+  lastChapter: null,
+  lastTopicId: null,
+  presentedCount: 0,
+  revisitQueue: [],
+  recentFormats: [],
 };
 
 function recomputeMissedTopics(
@@ -51,6 +59,7 @@ export default function App() {
   const [screen, setScreen] = useState<AppScreen>('settings');
   const [kbAvailable, setKbAvailable] = useState<boolean>(true);
   const [kbChecking, setKbChecking] = useState<boolean>(true);
+  const [topicsCatalog, setTopicsCatalog] = useState<KnowledgeBaseTopic[]>([]);
 
   // Preferences
   const [selectedSectionNumber, setSelectedSectionNumber] = useState<number | null>(null);
@@ -79,8 +88,14 @@ export default function App() {
       const res = await fetch(isRetry ? '/api/knowledge-base/retry' : '/api/status', {
         method: isRetry ? 'POST' : 'GET',
       });
-      const data = (await res.json()) as { available?: boolean };
+      const data = (await res.json()) as {
+        available?: boolean;
+        topics?: KnowledgeBaseTopic[];
+      };
       setKbAvailable(Boolean(data.available));
+      if (Array.isArray(data.topics)) {
+        setTopicsCatalog(data.topics);
+      }
     } catch {
       setKbAvailable(false);
     } finally {
@@ -107,6 +122,15 @@ export default function App() {
       const sec = CURRICULUM_SECTIONS.find((s) => s.number === opts.sectionNumber);
       if (!sec) return;
 
+      const selection = selectTargetTopicAndFormat({
+        sectionNumber: sec.number,
+        formatPreference: opts.fmt,
+        topicsCatalog,
+        stats: opts.stats,
+        focusMissedOnly: opts.missedOnly,
+        focusMissedTopics: opts.missedList,
+      });
+
       const reqId = ++activeRequestIdRef.current;
       setQuestionLoading(true);
       setQuestionError(null);
@@ -123,6 +147,8 @@ export default function App() {
             sectionName: sec.name,
             difficulty: opts.diff,
             formatPreference: opts.fmt,
+            targetTopicId: selection.targetTopic?.topicId,
+            targetFormat: selection.targetFormat,
             usedTopicIds: opts.stats.usedTopicIds,
             usedQuestionStems: opts.stats.usedQuestionStems,
             missedTopics: opts.missedOnly ? opts.missedList : opts.stats.missedTopics,
@@ -148,6 +174,10 @@ export default function App() {
           id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         };
 
+        const matchedTopic =
+          selection.targetTopic ??
+          topicsCatalog.find((t) => t.topicId === newQuestion.topicId);
+
         setActiveQuestion(newQuestion);
         setSessionStats((prev) => ({
           ...prev,
@@ -156,6 +186,21 @@ export default function App() {
           practisedSections: prev.practisedSections.includes(sec.number)
             ? prev.practisedSections
             : [...prev.practisedSections, sec.number],
+          coveredQuestions: [
+            ...prev.coveredQuestions,
+            { questionId: newQuestion.id, topicId: newQuestion.topicId },
+          ],
+          lastChapter: matchedTopic ? matchedTopic.chapter : prev.lastChapter,
+          lastTopicId: newQuestion.topicId,
+          presentedCount: prev.presentedCount + 1,
+          recentFormats: [...prev.recentFormats, newQuestion.format],
+          revisitQueue: selection.revisitQuestionId
+            ? prev.revisitQueue.map((entry) =>
+                entry.questionId === selection.revisitQuestionId
+                  ? { ...entry, revisited: true }
+                  : entry
+              )
+            : prev.revisitQueue,
         }));
       } catch (err) {
         if (reqId !== activeRequestIdRef.current) return;
@@ -170,7 +215,7 @@ export default function App() {
         }
       }
     },
-    []
+    [topicsCatalog]
   );
 
   const fetchErrorExplanation = useCallback(
@@ -260,10 +305,37 @@ export default function App() {
           isCorrect,
         },
       ];
+
+      let nextRevisitQueue = prev.revisitQueue;
+      if (!isCorrect && !focusMissedOnly) {
+        const alreadyScheduled = prev.revisitQueue.some(
+          (entry) => entry.topicId === activeQuestion.topicId
+        );
+        if (!alreadyScheduled) {
+          const catalogTopic = topicsCatalog.find(
+            (t) => t.topicId === activeQuestion.topicId
+          );
+          nextRevisitQueue = [
+            ...prev.revisitQueue,
+            {
+              questionId: activeQuestion.id,
+              topicId: activeQuestion.topicId,
+              title: catalogTopic?.title ?? activeQuestion.topicTitle,
+              section: catalogTopic?.section ?? selectedSectionNumber ?? activeSection.number,
+              chapter: catalogTopic?.chapter ?? prev.lastChapter ?? 0,
+              supportsNumerical: catalogTopic?.supportsNumerical ?? false,
+              eligibleAtQuestionNumber: prev.presentedCount + 2,
+              revisited: false,
+            },
+          ];
+        }
+      }
+
       return {
         ...prev,
         gradedAttempts: nextAttempts,
         missedTopics: recomputeMissedTopics(nextAttempts),
+        revisitQueue: nextRevisitQueue,
       };
     });
 
@@ -366,6 +438,8 @@ export default function App() {
       ...sessionStats,
       gradedAttempts: nextAttempts,
       missedTopics: recomputeMissedTopics(nextAttempts),
+      coveredQuestions: sessionStats.coveredQuestions.filter((q) => q.questionId !== reportedId),
+      revisitQueue: sessionStats.revisitQueue.filter((r) => r.questionId !== reportedId),
       revealedCount:
         questionStatus === 'revealed'
           ? Math.max(0, sessionStats.revealedCount - 1)
@@ -440,6 +514,7 @@ export default function App() {
 
   const gradedCount = sessionStats.gradedAttempts.length;
   const correctCount = sessionStats.gradedAttempts.filter((a) => a.isCorrect).length;
+  const topicsCoveredCount = new Set(sessionStats.coveredQuestions.map((q) => q.topicId)).size;
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -514,6 +589,7 @@ export default function App() {
           <ScreenSummary
             section={activeSection}
             practisedSections={sessionStats.practisedSections}
+            topicsCoveredCount={topicsCoveredCount}
             gradedCount={gradedCount}
             correctCount={correctCount}
             skippedCount={sessionStats.skippedCount}

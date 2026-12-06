@@ -30,9 +30,18 @@ const ALLOWED_UNITS = new Set([
   'none',
 ]);
 
+interface ParsedTopic {
+  topicId: string;
+  title: string;
+  section: number;
+  chapter: number;
+  supportsNumerical: boolean;
+}
+
 interface KnowledgeBaseState {
   available: boolean;
   systemInstruction: string;
+  topics: ParsedTopic[];
   loadedAt: string | null;
   error: string | null;
 }
@@ -70,9 +79,65 @@ interface MissedTopicInput {
 const kbState: KnowledgeBaseState = {
   available: false,
   systemInstruction: '',
+  topics: [],
   loadedAt: null,
   error: null,
 };
+
+function parseKnowledgeBaseTopics(markdown: string): ParsedTopic[] {
+  const lines = markdown.split(/\r?\n/);
+  let currentSection = 0;
+  let currentChapter = 0;
+  const rawTopics: Array<{
+    topicId: string;
+    title: string;
+    section: number;
+    chapter: number;
+    bodyLines: string[];
+  }> = [];
+
+  for (const line of lines) {
+    const secMatch = line.match(/^#\s+Section\s+(\d+)\b/i);
+    if (secMatch) {
+      currentSection = Number(secMatch[1]);
+      continue;
+    }
+    const chapMatch = line.match(/^##\s+Chapter\s+(\d+)\b/i);
+    if (chapMatch) {
+      currentChapter = Number(chapMatch[1]);
+      continue;
+    }
+    const topicMatch = line.match(/^###\s+(\d+\.\d+)\s+[—–-]\s+(.+)$/);
+    if (topicMatch && currentSection > 0) {
+      rawTopics.push({
+        topicId: topicMatch[1].trim(),
+        title: topicMatch[2].trim(),
+        section: currentSection,
+        chapter: currentChapter,
+        bodyLines: [],
+      });
+      continue;
+    }
+    if (rawTopics.length > 0 && !line.startsWith('#')) {
+      rawTopics[rawTopics.length - 1].bodyLines.push(line);
+    }
+  }
+
+  return rawTopics.map((t) => {
+    const body = t.bodyLines.join('\n');
+    const supportsNumerical =
+      /=|\bformula\b|\bcalculation\b|\bworked example\b|\bdivided by\b|\bmultiplied by\b/i.test(
+        body
+      );
+    return {
+      topicId: t.topicId,
+      title: t.title,
+      section: t.section,
+      chapter: t.chapter,
+      supportsNumerical,
+    };
+  });
+}
 
 async function fetchRemoteText(url: string): Promise<string> {
   const controller = new AbortController();
@@ -98,7 +163,12 @@ async function loadKnowledgeBase(): Promise<boolean> {
       fetchRemoteText(SYSTEM_PROMPT_URL),
       fetchRemoteText(KNOWLEDGE_BASE_URL),
     ]);
+    const parsedTopics = parseKnowledgeBaseTopics(knowledgeBaseText);
+    if (parsedTopics.length === 0) {
+      throw new Error('Parsed 0 topics from knowledge base.');
+    }
     kbState.systemInstruction = `${systemPromptText}\n\n# Supplied CSC Knowledge Base\n\n${knowledgeBaseText}`;
+    kbState.topics = parsedTopics;
     kbState.available = true;
     kbState.loadedAt = new Date().toISOString();
     kbState.error = null;
@@ -108,6 +178,7 @@ async function loadKnowledgeBase(): Promise<boolean> {
     console.error('Failed to load CSC prompt or knowledge base:', message);
     kbState.available = false;
     kbState.systemInstruction = '';
+    kbState.topics = [];
     kbState.error = 'Knowledge base unavailable. Practice is paused until access is restored.';
     return false;
   }
@@ -338,6 +409,7 @@ function formatServerNumericalWithUnit(
 function validateGeneratedQuestion(
   raw: unknown,
   expectedFormat: 'multiple_choice' | 'true_false' | 'numerical' | null,
+  expectedTopic: ParsedTopic | null,
   difficulty: string,
   strictFormatCheck: boolean
 ): GeneratedQuestion {
@@ -347,13 +419,22 @@ function validateGeneratedQuestion(
   const obj = raw as Record<string, unknown>;
 
   const topicId = typeof obj.topicId === 'string' ? obj.topicId.trim() : '';
-  const topicTitle = typeof obj.topicTitle === 'string' ? obj.topicTitle.trim() : '';
+  let topicTitle = typeof obj.topicTitle === 'string' ? obj.topicTitle.trim() : '';
   const format = obj.format;
   const question = typeof obj.question === 'string' ? obj.question.trim() : '';
   const explanation = typeof obj.explanation === 'string' ? obj.explanation.trim() : '';
 
   if (!topicId || !topicTitle || !question || !explanation) {
     throw new Error('Missing required question fields.');
+  }
+
+  if (expectedTopic) {
+    if (topicId !== expectedTopic.topicId) {
+      throw new Error(
+        `Topic mismatch: expected Topic ${expectedTopic.topicId} (${expectedTopic.title}), got ${topicId}.`
+      );
+    }
+    topicTitle = expectedTopic.title;
   }
 
   if (format !== 'multiple_choice' && format !== 'true_false' && format !== 'numerical') {
@@ -519,6 +600,7 @@ app.get('/api/status', async (_req: Request, res: Response) => {
   res.json({
     available: kbState.available,
     error: kbState.error,
+    topics: kbState.topics,
   });
 });
 
@@ -527,6 +609,7 @@ app.post('/api/knowledge-base/retry', async (_req: Request, res: Response) => {
   res.status(ok ? 200 : 503).json({
     available: kbState.available,
     error: kbState.error,
+    topics: kbState.topics,
   });
 });
 
@@ -558,10 +641,10 @@ app.post('/api/question', async (req: Request, res: Response) => {
   }
 
   const usedTopicIds = Array.isArray(body.usedTopicIds)
-    ? body.usedTopicIds.filter((t): t is string => typeof t === 'string').slice(-40)
+    ? body.usedTopicIds.filter((t): t is string => typeof t === 'string').slice(-60)
     : [];
   const usedQuestionStems = Array.isArray(body.usedQuestionStems)
-    ? body.usedQuestionStems.filter((s): s is string => typeof s === 'string').slice(-25)
+    ? body.usedQuestionStems.filter((s): s is string => typeof s === 'string').slice(-35)
     : [];
   const missedTopics: MissedTopicInput[] = Array.isArray(body.missedTopics)
     ? body.missedTopics
@@ -575,34 +658,83 @@ app.post('/api/question', async (req: Request, res: Response) => {
         .slice(0, 20)
     : [];
 
-  const expectedFormat = mapFormatPreferenceToApi(formatPreference);
+  const sectionTopics = kbState.topics.filter((t) => t.section === sectionNumber);
+  const requestedTopicId =
+    typeof body.targetTopicId === 'string' ? body.targetTopicId.trim() : '';
+
+  let targetTopic: ParsedTopic | null = null;
+  if (requestedTopicId) {
+    targetTopic =
+      sectionTopics.find((t) => t.topicId === requestedTopicId) ?? null;
+    if (!targetTopic) {
+      res.status(400).json({ error: 'Invalid targetTopicId for selected section.' });
+      return;
+    }
+  } else if (sectionTopics.length > 0) {
+    const usedSet = new Set(usedTopicIds);
+    const unused = sectionTopics.filter((t) => !usedSet.has(t.topicId));
+    const pool = unused.length > 0 ? unused : sectionTopics;
+    targetTopic = pool[Math.floor(Math.random() * pool.length)];
+  }
+
+  const requestedTargetFormat =
+    body.targetFormat === 'multiple_choice' ||
+    body.targetFormat === 'true_false' ||
+    body.targetFormat === 'numerical'
+      ? body.targetFormat
+      : null;
+
+  const explicitFormat = mapFormatPreferenceToApi(formatPreference);
+  const expectedFormat = explicitFormat ?? requestedTargetFormat;
 
   try {
     const ai = getGeminiClient();
 
     const question = await runWithSingleRetry(async (attempt, previousError) => {
+      // On Mixed retry after a numerical/calibration rejection, allow another format for this topic if needed
+      const enforceFormatStrictly =
+        explicitFormat !== null ||
+        attempt === 1 ||
+        (previousError !== undefined &&
+          !previousError.includes('Arithmetic') &&
+          !previousError.includes('answerExpression') &&
+          !previousError.includes('rejected'));
+
+      const effectiveExpectedFormat = enforceFormatStrictly ? expectedFormat : null;
+
       const promptParts = [
         `Generate one original CSC practice question as JSON matching the response schema.`,
         `Selected Curriculum Section: Section ${sectionNumber} — ${sectionName}`,
+      ];
+
+      if (targetTopic) {
+        promptParts.push(
+          `Write the question on Topic ${targetTopic.topicId} — ${targetTopic.title}. Set "topicId" to "${targetTopic.topicId}" and "topicTitle" to "${targetTopic.title}".`
+        );
+      }
+
+      promptParts.push(
         `Selected Difficulty: ${difficulty}`,
         `Difficulty Rules (strictly enforce):
 - Easy: recall of a fact or definition (reasoningSteps = 0).
 - Medium: apply one concept or formula to a scenario or calculation — not pure definition recall (reasoningSteps >= 1).
 - Hard: connect two or more distinct concepts OR require at least two dependent calculation steps — never a single-step calculation or simple definition (reasoningSteps >= 2).`,
         `Selected Format Preference: ${formatPreference}${
-          expectedFormat ? ` (must use format "${expectedFormat}")` : ' (choose an appropriate format: multiple_choice, true_false, or numerical)'
-        }`,
-      ];
+          effectiveExpectedFormat
+            ? ` (must use format "${effectiveExpectedFormat}")`
+            : ' (choose an appropriate format for this topic: multiple_choice, true_false, or numerical)'
+        }`
+      );
 
       if (focusMissedOnly && missedTopics.length > 0) {
         promptParts.push(
-          `Focus specifically on one of these missed topics using a fresh scenario or new numerical values: ${missedTopics
+          `Previously missed topics in this session: ${missedTopics
             .map((m) => `${m.topicId} ${m.topicTitle}`)
             .join('; ')}`
         );
       } else if (missedTopics.length > 0) {
         promptParts.push(
-          `Previously missed topics in this session (you may revisit one with new values or scenario when appropriate): ${missedTopics
+          `Previously missed topics in this session: ${missedTopics
             .map((m) => `${m.topicId} (${m.count} missed)`)
             .join(', ')}`
         );
@@ -610,7 +742,7 @@ app.post('/api/question', async (req: Request, res: Response) => {
 
       if (usedTopicIds.length > 0) {
         promptParts.push(
-          `Topics already covered in this session (vary topic coverage where possible): ${usedTopicIds.join(', ')}`
+          `Topics already covered in this session: ${usedTopicIds.join(', ')}`
         );
       }
 
@@ -622,7 +754,9 @@ app.post('/api/question', async (req: Request, res: Response) => {
 
       promptParts.push(
         `Requirements:`,
-        `- Ground the question, topicId, topicTitle, and explanation strictly in Section ${sectionNumber} of the Supplied CSC Knowledge Base.`,
+        targetTopic
+          ? `- Ground the question, topicId ("${targetTopic.topicId}"), topicTitle ("${targetTopic.title}"), and explanation strictly in Topic ${targetTopic.topicId} of Section ${sectionNumber} in the Supplied CSC Knowledge Base.`
+          : `- Ground the question, topicId, topicTitle, and explanation strictly in Section ${sectionNumber} of the Supplied CSC Knowledge Base.`,
         `- Originality: Do NOT reuse the worked-example numbers or scenarios from the knowledge base (for example, do not use $150 current assets / $100 current liabilities, $40 coupon / $800 price, or other verbatim worked-example figures). Always invent fresh, realistic hypothetical values.`,
         `- Do NOT reveal the answer or include an example value matching the answer inside the question text.`,
         `- Set "reasoningSteps" to the integer count of distinct reasoning or calculation steps required (0 = recall/definition, 1 = applying one concept or formula, 2+ = connecting two or more concepts or two or more dependent calculation steps).`,
@@ -634,8 +768,12 @@ app.post('/api/question', async (req: Request, res: Response) => {
 
       if (attempt === 2) {
         promptParts.push(
-          `IMPORTANT REGENERATION NOTICE: Your previous attempt was rejected (${previousError ?? 'validation failure'}). Strictly satisfy "${difficulty}" difficulty rules (Easy=0 steps recall; Medium>=1 step applying one concept/formula; Hard>=2 steps connecting 2+ concepts or 2+ dependent calculation steps)${
-            expectedFormat ? ` and strictly use format "${expectedFormat}"` : ''
+          `IMPORTANT REGENERATION NOTICE: Your previous attempt was rejected (${previousError ?? 'validation failure'}).${
+            targetTopic
+              ? ` You MUST write this question strictly on Topic ${targetTopic.topicId} — ${targetTopic.title} and set "topicId": "${targetTopic.topicId}".`
+              : ''
+          } Strictly satisfy "${difficulty}" difficulty rules (Easy=0 steps recall; Medium>=1 step applying one concept/formula; Hard>=2 steps connecting 2+ concepts or 2+ dependent calculation steps)${
+            effectiveExpectedFormat ? ` and strictly use format "${effectiveExpectedFormat}"` : ''
           }. For numerical questions, ensure "answerExpression" uses only numbers, +, -, *, /, ^, and parentheses and matches "correctValue".`
         );
       }
@@ -649,11 +787,11 @@ app.post('/api/question', async (req: Request, res: Response) => {
         'reasoningSteps',
         'difficultyCheck',
       ];
-      if (expectedFormat === 'multiple_choice') {
+      if (effectiveExpectedFormat === 'multiple_choice') {
         schemaRequired.push('options', 'correctOption');
-      } else if (expectedFormat === 'true_false') {
+      } else if (effectiveExpectedFormat === 'true_false') {
         schemaRequired.push('correctBoolean');
-      } else if (expectedFormat === 'numerical') {
+      } else if (effectiveExpectedFormat === 'numerical') {
         schemaRequired.push(
           'correctValue',
           'answerExpression',
@@ -733,7 +871,13 @@ app.post('/api/question', async (req: Request, res: Response) => {
         throw new Error('Empty response from Gemini.');
       }
       const parsed: unknown = JSON.parse(rawText);
-      return validateGeneratedQuestion(parsed, expectedFormat, difficulty, attempt === 1);
+      return validateGeneratedQuestion(
+        parsed,
+        effectiveExpectedFormat,
+        targetTopic,
+        difficulty,
+        enforceFormatStrictly
+      );
     });
 
     res.json(question);

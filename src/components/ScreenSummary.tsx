@@ -6,6 +6,7 @@ import { CurriculumSection, MissedTopicRecord } from '../types/csc';
 interface ScreenSummaryProps {
   section: CurriculumSection;
   practisedSections: number[];
+  topicsCoveredCount: number;
   gradedCount: number;
   correctCount: number;
   skippedCount: number;
@@ -18,6 +19,7 @@ interface ScreenSummaryProps {
 export default function ScreenSummary({
   section,
   practisedSections,
+  topicsCoveredCount,
   gradedCount,
   correctCount,
   skippedCount,
@@ -124,9 +126,14 @@ export default function ScreenSummary({
             </div>
           )}
 
-          {/* Skipped and revealed counts shown separately from score */}
+          {/* Topics covered and ungraded activity shown separately from score */}
           <div className="mt-5 flex flex-wrap items-center gap-4 border-t border-slate-200 pt-4 text-sm text-slate-600">
-            <span className="font-medium text-slate-700">Ungraded activity:</span>
+            <span className="font-mono font-medium text-slate-800 tabular-nums">
+              Topics covered: {topicsCoveredCount}
+            </span>
+            <span className="text-slate-300" aria-hidden="true">
+              ·
+            </span>
             <span className="font-mono tabular-nums">Skipped: {skippedCount}</span>
             <span className="text-slate-300" aria-hidden="true">
               ·
